@@ -10,6 +10,29 @@ Ba triệu chứng trên là ba lỗi khác nhau. Đăng nhập thành công ch�
 
 ---
 
+## 0. Trả lời nhanh: có phải bản mới zca bỏ tính năng, phải cài bản cũ?
+
+Không. Ba câu chốt:
+
+1. **Không phải `zca-js` bỏ tính năng.** Zalo (phía máy chủ) đã xoá đường `/api/group/history`. Mọi phiên bản thư viện gọi vào đường đó đều nhận 484/404, kể cả bản cũ nhất.
+2. **Phải nâng cấp, không phải hạ cấp.** Đường thay thế `getCloudMessage` chỉ có từ `zca-js@2.4.0`. Bản `2.1.2` không có hàm này. Cài bản cũ hơn thì càng không có.
+3. **Gửi tin không hề bị ảnh hưởng bởi chuyện này.** Hàm gửi vẫn nguyên. Ai gửi được trước đây thì vẫn gửi được. Lỗi 484 chỉ chặn việc **đọc lịch sử cũ**, không chặn việc gửi.
+
+Vì vậy, nếu bot báo "chưa có kênh gửi tin vào nhóm" thì nguyên nhân **không phải phiên bản thư viện**. Nó là cấu hình kênh chưa khai, xem mục 3.
+
+Bảng quyết định:
+
+| Tình huống | Việc phải làm |
+|---|---|
+| Chỉ cần bot trả lời tin mới trong nhóm | Bỏ hẳn phần đọc lịch sử. Không cần nâng cấp gì. |
+| Cần tóm tắt/backfill tin cũ | `npm install zca-js@^2.4.0`, đổi sang `getCloudMessage` |
+| Bot báo chưa có kênh gửi | Khai kênh + nhóm trong config (mục 3). Không liên quan phiên bản |
+| Tin gửi được nhưng không có tên xanh | Sai `uid`/`len` của tag (mục 5) |
+
+Một câu để nhớ: **lỗi 484 là lỗi đọc, không phải lỗi gửi.** Sửa nhầm chỗ này là mất thời gian vô ích.
+
+---
+
 ## 1. Phân biệt hai đường
 
 Zalo cá nhân có đúng hai đường gửi, không có đường thứ ba:
@@ -223,3 +246,64 @@ Chỉ báo "đã sửa" khi bước 4 gửi được thật và bước 6 có ti
 1. Không dùng tên nhóm làm khoá cấu hình. Tên đổi là hỏng im lặng.
 2. Không gọi `getGroupChatHistory` trên bản `zca-js` mới. Hàm còn đó nhưng đường đã chết.
 3. Không báo "đã sửa" khi chưa gửi được một tin thật vào nhóm.
+
+---
+
+## 10. Checklist áp cho mọi học viên, không phân biệt ca
+
+Chạy đúng thứ tự này. Mỗi bước có kết quả rõ ràng, không đoán.
+
+**Bước 1 — Phiên còn sống không**
+
+```bash
+node -e "
+import('zca-js').then(async ({Zalo})=>{
+  const s=JSON.parse(require('fs').readFileSync('./secrets/session.json','utf8'));
+  const api=await new Zalo({selfListen:false}).login(s);
+  console.log('ownId', await api.getOwnId());
+});
+"
+```
+
+Ra số ID là phiên sống. Lỗi 407/fetch failed là proxy, sang mục 6.
+
+**Bước 2 — Nhóm có tồn tại và bot có trong nhóm không**
+
+```bash
+node -e "
+import('zca-js').then(async ({Zalo})=>{
+  const s=JSON.parse(require('fs').readFileSync('./secrets/session.json','utf8'));
+  const api=await new Zalo({selfListen:false}).login(s);
+  const g=await api.getAllGroups();
+  for(const [id,v] of Object.entries(g.gridVerMap||{})) console.log(id,'|',v.name);
+});
+"
+```
+
+Không thấy nhóm cần dùng = bot chưa được thêm vào nhóm, hoặc đang đăng nhập nhầm tài khoản. Sửa ở Zalo, không sửa ở code.
+
+**Bước 3 — Gửi thật một tin**
+
+Dùng `scripts/send_message.mjs` với group ID dạng số, có `--mention-uid` và `--mention-name`. Ra `{"ok":true}` và tin hiện trong nhóm là tài khoản gửi được. Không gửi được thì là quyền tài khoản hoặc ID sai, không phải config.
+
+**Bước 4 — Phiên bản thư viện**
+
+```bash
+node -e "console.log(require('./node_modules/zca-js/package.json').version)"
+```
+
+`2.4.0` trở lên: dùng `getCloudMessage` nếu cần lịch sử. Dưới `2.4.0`: chỉ dùng sự kiện `message`, không gọi lịch sử.
+
+**Bước 5 — Cấu hình kênh**
+
+Kiểm 4 khoá: `enabled`, `groupPolicy`, `groups.<id>.enabled`, `requireMention`. Thiếu một khoá là bot im.
+
+```bash
+openclaw channels status --probe
+```
+
+**Bước 6 — Gửi thử từ bot**
+
+Nhắn một tin trong nhóm đúng điều kiện kích hoạt (gọi tên nếu `requireMention: true`). Có tin trả lời mới là xong.
+
+Ba mốc không được bỏ qua: bước 3 gửi được, bước 5 probe xanh, bước 6 có tin thật. Thiếu một mốc thì chưa sửa xong, đừng báo khách là đã xong.
