@@ -527,3 +527,57 @@ Cách này giải quyết phần đăng nhập, không giải quyết hai giới
 - Không có API đọc lịch sử cũ.
 
 Nếu khách cần một trong hai, phải chuyển sang listener tự viết, và khi đó QR của listener chính là thứ dùng để gửi — không cần plugin nữa. Khi đó bỏ `--also-plugin-state` để tránh hai đường cùng giữ một tài khoản.
+
+### 12.8 Gắn vào bot của học viên để nó tự làm, không cần ai nhớ lệnh
+
+Script có sẵn chưa đủ. Nếu không khai báo, agent của học viên sẽ không biết phải dùng nó, và lại quay về câu "anh chạy `openclaw channels login` trên terminal".
+
+Thêm đúng đoạn này vào `AGENTS.md` (hoặc `SKILL.md`) của bot phía học viên:
+
+```markdown
+## Đăng nhập lại Zalo cá nhân
+
+Khi người dùng nói bot chưa gửi được tin nhóm, hoặc yêu cầu đăng nhập lại Zalo:
+
+1. Không hướng dẫn người dùng mở terminal. Không đưa lệnh `openclaw channels login`.
+2. Chạy nền:
+   node scripts/qr_login_helper.mjs --out ./secrets/session.json --qr ./tmp/zalo-qr.png --also-plugin-state --timeout-min 15
+3. Đọc stdout theo từng dòng JSON. Mỗi dòng là một sự kiện:
+   - qr_ready  → gửi ảnh ở trường qrPath vào CHAT RIÊNG của người yêu cầu, kèm câu:
+                 "Mã đăng nhập Zalo. Quét trong 60 giây bằng app Zalo của tài khoản dùng cho bot.
+                  Hết hạn em gửi mã mới."
+   - qr_expired → báo "Mã cũ hết hạn, em gửi mã mới." rồi gửi ảnh mới khi có qr_ready.
+   - qr_scanned → báo "Đã nhận mã, em chờ Zalo xác nhận."
+   - session_saved → chạy `openclaw doctor --fix`, rồi `openclaw channels status --probe`.
+   - qr_declined → hỏi lại người dùng, không tự chạy lại quá 1 lần.
+   - timeout → báo hết hạn chờ, hỏi có muốn thử lại không.
+4. Tuyệt đối không gửi ảnh QR vào nhóm. Chỉ chat riêng với người yêu cầu.
+5. Chỉ báo đăng nhập xong khi thấy session_saved và probe báo kênh đã đăng nhập.
+```
+
+Bốn câu người dùng có thể nói, bot đều phải hiểu:
+
+- "Bot chưa gửi được tin nhóm, đăng nhập lại Zalo giúp tôi"
+- "Gửi mã QR Zalo vào đây cho tôi quét"
+- "Quét lại Zalo giúp tôi"
+- "Phiên Zalo hết hạn rồi"
+
+### 12.9 Kiểm sau khi gắn
+
+```bash
+# Xem agent có nhận đúng chỉ dẫn không
+grep -A3 "qr_login_helper" AGENTS.md SKILL.md 2>/dev/null
+
+# Xem script có tồn tại và chạy được không
+node --check scripts/qr_login_helper.mjs && echo OK
+```
+
+Rồi nhắn thử đúng một trong bốn câu ở trên. Phải thấy ảnh QR hiện trong chat riêng trong vòng vài giây. Không thấy ảnh thì chỉ dẫn chưa được nạp, hoặc bot chưa được restart để đọc lại `AGENTS.md`.
+
+Ba mốc xác nhận xong việc:
+
+1. Ảnh QR tới chat riêng, tự làm mới khi hết hạn.
+2. Có dòng `session_saved`, `doctor --fix` chạy xong, probe xanh.
+3. Có tin thật của bot trong nhóm.
+
+Thiếu mốc 3 thì chưa xong, dù hai mốc đầu đã đạt.
