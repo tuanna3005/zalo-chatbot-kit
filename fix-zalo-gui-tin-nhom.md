@@ -1,0 +1,225 @@
+# Sửa lỗi: đăng nhập Zalo được nhưng không gửi được tin vào nhóm
+
+Triệu chứng thường gặp:
+
+- Bot báo "đã đăng nhập Zalo thành công", phiên lưu cục bộ.
+- Bot báo "API lịch sử trả 484" khi định đọc tin nhóm.
+- Bot báo "chưa có kênh gửi tin vào nhóm", hoặc chỉ dán tin cho người dùng tự gửi.
+
+Ba triệu chứng trên là ba lỗi khác nhau. Đăng nhập thành công chỉ chứng minh cookie + imei + userAgent còn sống, không chứng minh tài khoản có quyền gửi vào nhóm và cũng không chứng minh phần gửi đã được nối.
+
+---
+
+## 1. Phân biệt hai đường
+
+Zalo cá nhân có đúng hai đường gửi, không có đường thứ ba:
+
+| Đường | Bản chất | Khi nào dùng |
+|---|---|---|
+| Tự viết listener (`zca-js` trực tiếp) | Tự login, tự bắt sự kiện, tự gọi `api.sendMessage` | Cần kiểm soát hàng đợi, RAG, cổng an toàn |
+| Plugin kênh của OpenClaw (`zalouser`) | OpenClaw giữ kết nối, tự gửi câu trả lời của agent | Chỉ cần agent trả lời, không cần logic riêng |
+
+Sai lầm hay gặp: chạy script login của đường 1, rồi tưởng OpenClaw/agent khác sẽ tự gửi được. Không. Script login chỉ lưu phiên; không có tiến trình nào gửi hộ.
+
+---
+
+## 2. Kiểm tra 5 phút: tài khoản có gửi được không
+
+Làm bước này trước khi sửa bất cứ thứ gì. Nó tách "tài khoản bị chặn" khỏi "phần mềm chưa nối".
+
+```bash
+# 1) Lấy group ID thật, dạng số. Không đoán theo tên nhóm.
+node -e "
+import('zca-js').then(async ({Zalo})=>{
+  const s=JSON.parse(require('fs').readFileSync('./secrets/session.json','utf8'));
+  const api=await new Zalo({selfListen:false,logging:true}).login(s);
+  const g=await api.getAllGroups();
+  for(const [id,v] of Object.entries(g.gridVerMap||{})) console.log(id, v.name);
+});
+"
+```
+
+```bash
+# 2) Gửi thử đúng một tin vào nhóm, có tag thật.
+node scripts/send_message.mjs \
+  --session ./secrets/session.json \
+  --thread-id '<GROUP_ID_DANG_SO>' \
+  --type group \
+  --mention-uid '<UID_NGUOI_NHAN>' \
+  --mention-name '<TEN_HIEN_THI>' \
+  --message '@<TEN_HIEN_THI> Em chào anh/chị ạ.'
+```
+
+Kết quả đọc như sau:
+
+- `{"ok":true,...}` và tin hiện trong nhóm: tài khoản gửi được. Lỗi nằm ở phần nối, đọc mục 3.
+- `ZcaApiError: ... code 484`: sai đường đọc lịch sử, đọc mục 4.
+- `Missing threadId` / `Invalid mentions`: sai định dạng ID hoặc tag, đọc mục 5.
+- `Request failed with status code 404` ở lệnh lấy lịch sử: endpoint đã bị Zalo bỏ, đọc mục 4.
+- Lỗi tunnel 407 / fetch failed khi login: proxy cũ, đọc mục 6.
+
+---
+
+## 3. Phần nối gửi tin chưa bật
+
+Nếu bước 2 gửi được mà bot vẫn "chưa có kênh gửi", nguyên nhân là cấu hình kênh, không phải Zalo.
+
+Với plugin OpenClaw `zalouser`, đủ bốn điều kiện mới gửi được vào nhóm:
+
+1. Kênh bật.
+2. Nhóm nằm trong allowlist.
+3. Người gửi trong nhóm được phép kích hoạt.
+4. Cổng mention đúng ý muốn.
+
+```json5
+{
+  channels: {
+    zalouser: {
+      enabled: true,
+      dmPolicy: "pairing",
+      groupPolicy: "allowlist",
+      groupAllowFrom: ["<UID_NGUOI_DUOC_PHEP>"],
+      groups: {
+        "<GROUP_ID_DANG_SO>": { enabled: true, requireMention: false }
+      },
+      historyLimit: 50
+    }
+  }
+}
+```
+
+Giải thích từng dòng bằng lời thường:
+
+- `groupPolicy: "allowlist"` nghĩa là chỉ những nhóm có tên trong danh sách mới được bot nói. Mặc định là chặt, nên nhóm không khai thì bot im.
+- `groupAllowFrom` là danh sách người được phép kích hoạt bot trong nhóm. Để trống nghĩa là mở cho mọi người trong nhóm đó. Đây là chỗ dễ hiểu nhầm nhất: nó không thừa hưởng từ `allowFrom` của tin riêng.
+- `requireMention: false` nghĩa là bot trả lời mọi tin trong nhóm, không cần ai gọi tên. Muốn bot chỉ trả lời khi được gọi tên thì để `true`.
+- Khoá nhóm phải là **ID dạng số**. Tên nhóm chỉ khớp khi bật `dangerouslyAllowNameMatching: true`, và đó là chế độ phá kính: tên nhóm đổi là cấu hình trượt.
+
+Kiểm sau khi sửa:
+
+```bash
+openclaw channels status --probe
+openclaw directory groups list --channel zalouser --query "<ten nhom>"
+```
+
+Nếu `channels status` báo kênh chưa đăng nhập, làm lại login đúng kênh:
+
+```bash
+openclaw channels login --channel zalouser
+```
+
+Lưu ý: đăng nhập bằng script riêng không đăng nhập hộ plugin. Hai đường giữ phiên riêng.
+
+---
+
+## 4. Lỗi 484 / 404 khi đọc lịch sử nhóm
+
+Đây không phải lỗi cấu hình. Zalo đã bỏ endpoint `/api/group/history`. Thư viện `zca-js` đánh dấu hàm `getGroupChatHistory` là **deprecated** trong mã nguồn chính thức và chuyển sang dịch vụ cloud message:
+
+- Vấn đề gốc: `https://github.com/RFS-ADRENO/zca-js/issues/356` và `/issues/367`
+- Hàm thay thế: `getCloudMessage` (dịch vụ `group_cloud_message`, endpoint `/api/cm/getrecentv2` và `/api/cm/getoldv2`)
+- Bản `zca-js` có `getCloudMessage`: từ `2.4.0`. Bản `2.1.2` không có hàm này, chỉ có hằng dịch vụ trong context.
+
+Cách sửa:
+
+```bash
+npm install zca-js@^2.4.0
+```
+
+```js
+// Bỏ: await api.getGroupChatHistory(groupId, 50);  // 404/484
+// Dùng:
+let page = await api.getCloudMessage(groupId);
+const msgs = [...page.groupMsgs];
+while (page.hasMore) {
+  const next = await api.getCloudMessage(groupId, page.lastMsgId, { isOld: page.isOld });
+  if (!next.groupMsgs.length && (next.isFiltered || next.lastMsgId === page.lastMsgId)) break;
+  msgs.push(...next.groupMsgs);
+  page = next;
+}
+```
+
+Ba chi tiết dễ sai:
+
+- `hasMore` là số `1`/`0`, không phải boolean thật. So sánh kiểu truthy vẫn đúng, nhưng đừng so `=== true`.
+- Phải truyền lại `page.isOld` cho trang kế, không thì phân trang nhảy sai vùng lưu trữ.
+- Mã `-69` nghĩa là "hết tin để tải, dừng phân trang", không phải lỗi mạng. Gặp `-69` thì thoát vòng lặp, đừng retry.
+
+Điều quan trọng nhất: **bot trả lời nhóm không cần đọc lịch sử cũ.** Tin đến qua sự kiện `message` là đủ. Nếu chỉ cần trả lời, hãy bỏ hẳn phần gọi lịch sử. Đọc lịch sử chỉ cần khi muốn tóm tắt tin cũ hoặc backfill.
+
+---
+
+## 5. Định dạng ID và tag
+
+Ba giá trị khác nhau, không được lẫn:
+
+| Giá trị | Lấy ở đâu | Dùng cho |
+|---|---|---|
+| Group ID | `getAllGroups().gridVerMap` hoặc `directory groups list` | `threadId` |
+| User ID người nhận | `msg.data.uidFrom` của chính tin họ gửi | `uid` trong `mentions` |
+| Tên hiển thị | `msg.data.dName` | `@Tên` trong nội dung |
+
+Luật cứng về tag:
+
+- Zalo cho tag ở bất kỳ đâu, miễn `pos` đúng. Nhưng nên để **đầu câu**: khách nhìn thấy ngay mình được gọi, và tránh lệch `pos` khi cắt chuỗi.
+- `pos` là vị trí bắt đầu trong chuỗi, tính từ 0, tính bằng ký tự Unicode.
+- `len` là độ dài `@Tên` tính bằng **ký tự Unicode**, không phải byte. Dùng `Array.from('@'+name).length`.
+- `uid` phải là ID thật của người trong nhóm. Không bịa, không lấy ID của chính bot.
+- Người không có trong nhóm thì nêu tên suông, không tag chết.
+
+Một dấu hiệu sai: gửi thành công mà Zalo không hiện tên xanh. Nghĩa là `uid` không thuộc nhóm, hoặc `len` lệch vì tính byte.
+
+---
+
+## 6. Lỗi login: tunnel 407, fetch failed
+
+Nguyên nhân không phải Zalo. Máy chạy bot đi ra ngoài qua một proxy, mật khẩu proxy bị đổi trong khi tiến trình sống lâu vẫn giữ bản cũ.
+
+Cách sửa: xoá biến proxy **trước khi** node chạy, ở wrapper bash, không phải trong file `.mjs`.
+
+```bash
+#!/usr/bin/env bash
+unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy ALL_PROXY all_proxy NODE_USE_ENV_PROXY
+export NO_PROXY=127.0.0.1,localhost
+exec node scripts/listener.mjs
+```
+
+Lý do phải làm ở wrapper: ES module nạp xong mới chạy tới dòng code đầu tiên, mà proxy đã được đọc lúc nạp. Sửa trong `.mjs` là quá muộn.
+
+Và PM2 phải trỏ vào wrapper, không trỏ vào `.mjs`.
+
+---
+
+## 7. Thứ tự sửa, đúng 6 bước
+
+1. Lấy group ID dạng số bằng `getAllGroups`. Không dùng tên nhóm làm khoá.
+2. Cài `zca-js@^2.4.0`.
+3. Bỏ mọi lời gọi `getGroupChatHistory`. Nếu cần lịch sử thì đổi sang `getCloudMessage`; nếu chỉ cần trả lời thì bỏ hẳn.
+4. Gửi thử một tin vào nhóm bằng script, xem kết quả. Đây là mốc xác nhận tài khoản gửi được.
+5. Bật kênh và khai nhóm: `enabled`, `groupPolicy`, `groupAllowFrom`, `groups.<id>.enabled`, `requireMention`.
+6. `openclaw channels status --probe`, rồi gửi thử từ chính bot.
+
+Chỉ báo "đã sửa" khi bước 4 gửi được thật và bước 6 có tin thật trong nhóm. Kiểm cú pháp, restart, đọc log mới — thiếu một bước là chưa sửa.
+
+---
+
+## 8. Bảng chẩn đoán nhanh
+
+| Thấy gì | Nghĩa là | Sửa ở đâu |
+|---|---|---|
+| "Đã đăng nhập thành công" rồi im | phiên sống, phần gửi chưa nối | mục 3 |
+| "API lịch sử trả 484" | đường đọc lịch sử bị bỏ | mục 4 |
+| "chưa có kênh gửi tin vào nhóm" | kênh hoặc allowlist chưa khai | mục 3 |
+| 404 ở `/api/group/history` | endpoint đã bị Zalo bỏ | mục 4 |
+| Gửi được nhưng không có tên xanh | `uid` hoặc `len` sai | mục 5 |
+| Login fail, `407`, `fetch failed` | proxy cũ | mục 6 |
+| Bot im trong nhóm dù đã cấu hình | `requireMention: true` mà không ai gọi tên | mục 3 |
+| Bot trả lời tin riêng, không trả lời nhóm | nhóm không nằm trong `groups` | mục 3 |
+
+---
+
+## 9. Ba điều tuyệt đối không làm
+
+1. Không dùng tên nhóm làm khoá cấu hình. Tên đổi là hỏng im lặng.
+2. Không gọi `getGroupChatHistory` trên bản `zca-js` mới. Hàm còn đó nhưng đường đã chết.
+3. Không báo "đã sửa" khi chưa gửi được một tin thật vào nhóm.
