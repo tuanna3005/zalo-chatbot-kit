@@ -307,3 +307,74 @@ openclaw channels status --probe
 Nhắn một tin trong nhóm đúng điều kiện kích hoạt (gọi tên nếu `requireMention: true`). Có tin trả lời mới là xong.
 
 Ba mốc không được bỏ qua: bước 3 gửi được, bước 5 probe xanh, bước 6 có tin thật. Thiếu một mốc thì chưa sửa xong, đừng báo khách là đã xong.
+
+---
+
+## 11. Ca đặc biệt: đã đọc được tin nhóm nhưng vẫn không gửi được
+
+Đây là ca hay gặp nhất sau khi làm xong mục 4, và nó làm người sửa tưởng mình sai tiếp.
+
+Triệu chứng: bot tóm tắt được tin trong nhóm rất đúng, có tên người, có giờ, nhưng vẫn báo "chưa gửi được", "chưa có kênh gửi", hoặc đưa tin cho người dùng tự dán.
+
+Nguyên nhân: **đọc và gửi dùng hai kho đăng nhập khác nhau.**
+
+| Việc | Đăng nhập bằng | Kho lưu |
+|---|---|---|
+| Script `login_qr.mjs` (đọc tin, gửi tay) | QR của script | `secrets/zalo-personal-session.json` |
+| Plugin kênh `zalouser` (OpenClaw tự gửi) | `openclaw channels login` | Kho state của plugin, khoá `credentials` |
+
+Quét QR cho script **không** đăng nhập hộ plugin. Và ngược lại. Đây không phải lỗi, đây là thiết kế: hai thứ chạy trong hai tiến trình khác nhau, không chia sẻ cookie.
+
+Nên nếu bot đọc được tin mà không gửi được, thì việc còn thiếu **không phải** sửa code, không phải nâng thư viện, mà là đăng nhập cho đúng đường gửi.
+
+### 11.1 Đăng nhập cho plugin, đúng cách
+
+Lệnh này **phải chạy trên terminal thật của máy Gateway**, không chạy qua agent/tool, không chạy qua chat:
+
+```bash
+openclaw plugins install @openclaw/zalouser   # nếu chưa cài
+openclaw channels login --channel zalouser    # quét QR bằng app Zalo của tài khoản đó
+```
+
+Lý do phải terminal thật: đây là luồng quét QR có tương tác, cần hiện mã và chờ người quét. Chạy qua công cụ tự động sẽ bị từ chối đúng như thiết kế.
+
+Sau khi quét:
+
+```bash
+openclaw channels status --probe
+```
+
+Phải thấy kênh `zalouser` đã đăng nhập. Nếu chưa, kiểm lại đã bật `channels.zalouser.enabled: true` chưa và Gateway đã nạp lại cấu hình chưa.
+
+### 11.2 Hai điều plugin không làm được, phải biết trước
+
+Đọc mã nguồn plugin `@openclaw/zalouser` bản `2026.12.2`:
+
+1. **Plugin không gửi tag thật.** Hàm gửi của plugin chỉ đọc `mentions` ở tin đến, không truyền `mentions` khi gửi đi. Nghĩa là câu trả lời sẽ không có tên xanh. Nếu khách cần tag thật thì phải dùng listener tự viết, không dùng plugin.
+2. **Plugin không có API đọc lịch sử.** Nó đóng gói `zca-js` bản `2.2.0`, không có `getCloudMessage`. Nó bù bằng cách tự lưu tin nhóm bị bỏ qua vào hàng đợi nội bộ, giới hạn `historyLimit` (mặc định 50). Nghĩa là không đọc được lịch sử cũ trước khi bật bot.
+
+Hệ quả thực tế: nếu một bot vừa đọc lịch sử bằng script (có `getCloudMessage`) vừa gửi bằng plugin, thì đó là hai hệ ghép lại. Chạy được, nhưng phải hiểu rõ: đọc bằng kho A, gửi bằng kho B, và tag sẽ không có.
+
+### 11.3 Chọn một trong hai, đừng ghép nửa vời
+
+| Cần gì | Chọn |
+|---|---|
+| Chỉ trả lời tin mới, không cần tag, không cần lịch sử | Plugin `zalouser`. Cấu hình là xong, không viết code. |
+| Cần tag thật, cần hàng đợi riêng, cần RAG/cổng an toàn riêng | Listener tự viết. Không cần plugin. |
+| Cần cả hai | Chạy listener tự viết làm đường gửi duy nhất, plugin tắt hẳn. Đừng để hai tiến trình cùng gửi một tài khoản. |
+
+Điều tối kỵ: hai tiến trình cùng đăng nhập một tài khoản Zalo và cùng gửi. Zalo chỉ cho một listener web hoạt động tại một thời điểm; cái mở sau sẽ đá cái trước, gây "đang chạy mà không nhận tin".
+
+### 11.4 Câu trả lời mẫu gửi học viên
+
+> Anh/chị đang đọc được tin nghĩa là phiên của script còn sống. Nhưng phần gửi của OpenClaw dùng một phiên riêng, chưa đăng nhập.
+>
+> Anh/chị mở terminal trên máy chạy Gateway (không qua chat), chạy:
+>
+> `openclaw channels login --channel zalouser`
+>
+> Quét mã QR bằng app Zalo của đúng tài khoản đó. Xong chạy `openclaw channels status --probe` để kiểm.
+>
+> Sau đó nhắn thử một tin trong nhóm. Nếu vẫn không gửi, gửi em kết quả của lệnh probe.
+>
+> Lưu ý: phiên quét cho script không dùng chung được cho phần gửi này. Phải quét riêng.
