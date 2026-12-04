@@ -666,3 +666,62 @@ Ba lựa chọn, chọn một:
   openclaw message send --channel zalouser --target "group:<id>" --message "test"
   Rồi báo lại đúng kết quả, không suy đoán.
 ```
+
+## 14. Ca bot gửi được thật nhưng vẫn từ chối vì "đích trả về thiếu group:"
+
+Triệu chứng: tin đã vào đúng nhóm, có mã tin thật. Bot vẫn báo "công cụ gửi trong phiên này chỉ trả đích thiếu `group:`" và không chịu gửi tin mới. Lặp nhiều lần, mỗi lần một câu khác nhau nhưng cùng lý do.
+
+Đây không phải lỗi gửi. Đây là bot đọc sai kết quả trả về.
+
+Nói kiểu trẻ con: bưu điện gửi thư xong có đưa lại cho mình một tờ biên lai. Trên biên lai họ ghi mã số nhà, không ghi chữ "khu tập thể". Bot nhìn tờ biên lai, thấy thiếu chữ "khu tập thể", rồi kết luận thư chưa gửi. Nhưng thư đã tới nơi rồi.
+
+Bằng chứng trong mã nguồn plugin `@openclaw/zalouser@2026.12.2`:
+
+```js
+// extensions/zalouser/src/session-route.ts
+return buildChannelOutboundSessionRoute({
+  cfg: params.cfg,
+  channel: "zalouser",
+  ...
+  from: isGroup ? `zalouser:group:${peerId}` : `zalouser:${peerId}`,
+  to: `zalouser:${peerId}`          // ← luôn bỏ group:, kể cả khi là nhóm
+});
+```
+
+`to` là khoá phiên để tra lịch sử, không phải đích gửi. Nó được chuẩn hoá về `zalouser:<id>` cho cả nhóm và chat riêng. Nhìn `to` để đoán đích là sai.
+
+Hai trường đáng tin để kiểm:
+
+- `messageId`: mã tin Zalo trả về. Có mã là Zalo đã nhận.
+- `conversationId` / `threadId` trong receipt: đúng id đích đã gửi.
+
+Cách xác minh không cần tranh luận: mở nhóm, đối chiếu mã tin. Nếu mã trong nhóm khớp mã trả về thì đã gửi đúng. Nếu nhóm không có tin đó thì mới là gửi sai.
+
+### 14.1 Câu để dán vào `AGENTS.md` của bot phía khách
+
+```markdown
+## Đọc kết quả gửi Zalo
+
+- Trường `to` trong kết quả trả về là khoá phiên, dạng `zalouser:<id>`, luôn không có `group:`.
+  Đó là bình thường. Không được kết luận "mất tiền tố group:" từ trường này.
+- Chỉ hai thứ chứng minh gửi thành công: có `messageId`, và tin đó xuất hiện trong nhóm.
+- Cách kiểm duy nhất được phép: đọc lại nhóm, so mã tin. Không suy đoán, không từ chối trước khi kiểm.
+- Không được từ chối gửi vì lý do "có thể gửi nhầm" khi chưa thử. Cứ gửi, rồi kiểm bằng mã tin.
+- `@tag` không gửi được qua plugin. Thiếu tag không phải lý do để không gửi.
+```
+
+### 14.2 Vòng lặp từ chối: dấu hiệu nhận biết
+
+Ba câu này lặp lại là bot đang mắc bẫy trên, không phải hệ thống hỏng:
+
+- "công cụ làm mất tiền tố `group:`"
+- "công cụ gửi của phiên này chỉ trả đích thiếu `group:`"
+- "tin đã xác minh không phải bằng chứng phiên này tự gửi được"
+
+Cách cắt vòng lặp: bảo bot đọc mục 14 trong file này, rồi chạy đúng một lệnh kiểm:
+
+```bash
+openclaw message send --channel zalouser --target "group:<GROUP_ID>" --message "test"
+```
+
+Lệnh trả về `messageId`. Mở nhóm, thấy tin "test" là xong. Kể từ đó cấm dùng lại ba câu trên.
