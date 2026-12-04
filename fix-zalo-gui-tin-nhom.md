@@ -378,3 +378,152 @@ Hệ quả thực tế: nếu một bot vừa đọc lịch sử bằng script (
 > Sau đó nhắn thử một tin trong nhóm. Nếu vẫn không gửi, gửi em kết quả của lệnh probe.
 >
 > Lưu ý: phiên quét cho script không dùng chung được cho phần gửi này. Phải quét riêng.
+
+---
+
+## 12. Cách gọn hơn: gửi QR qua chat để người dùng quét lại
+
+Có. Và đây là cách nên dùng khi hỗ trợ từ xa, vì nó bỏ được yêu cầu "mở terminal trên máy chủ".
+
+Điều kiện duy nhất: **phải có một kênh chat riêng đã hoạt động** (Telegram, Zalo OA, web chat) để gửi ảnh QR cho đúng người. Kênh Zalo cá nhân đang hỏng chính là kênh không dùng được để gửi QR cho chính nó.
+
+### 12.1 Vì sao cách này hiệu quả
+
+Ba việc khó của cách cũ:
+
+1. Người dùng phải SSH hoặc mở terminal trên máy chủ.
+2. Phiên bản `openclaw channels login --channel zalouser` là lệnh tương tác, công cụ tự động bị chặn theo thiết kế.
+3. QR hết hạn sau khoảng 60 giây, dán qua chat rất dễ trễ.
+
+Cách mới xử lý cả ba: bot tự sinh mã, tự đẩy ảnh qua chat, tự làm mới khi hết hạn. Người dùng chỉ cần mở app Zalo và quét.
+
+### 12.2 Script có sẵn
+
+Đã đặt tại `scripts/qr_login_helper.mjs`. Không cần cài thêm gì, dùng `zca-js` đã có.
+
+Chạy:
+
+```bash
+node scripts/qr_login_helper.mjs \
+  --out ./secrets/session.json \
+  --qr ./tmp/zalo-qr.png \
+  --also-plugin-state \
+  --timeout-min 15
+```
+
+Script in ra JSON theo dòng, mỗi dòng một sự kiện:
+
+| Sự kiện | Nghĩa | Việc phải làm |
+|---|---|---|
+| `qr_ready` | ảnh QR mới đã ghi ra `qrPath` | Gửi ảnh đó cho người dùng, kèm hạn 60 giây |
+| `qr_expired` | mã cũ hết hạn, script tự sinh mã mới | Gửi lại ảnh mới, không cần chạy lại lệnh |
+| `qr_scanned` | người dùng đã quét | Chờ máy chủ Zalo trả phiên |
+| `login_info_captured` | đã lấy được cookie + imei | Không làm gì |
+| `session_saved` | đã lưu phiên | Xong phần đọc |
+| `plugin_state_candidate_written` | đã ghi file chờ cho plugin | Chạy `openclaw doctor --fix` |
+| `qr_declined` | người dùng bấm từ chối | Hỏi lại, chạy lại lệnh |
+| `timeout` | quá 15 phút chưa quét | Chạy lại |
+
+Hai tham số đáng chú ý:
+
+- `--max-refresh 12`: tự làm mới QR tối đa 12 lần, tương đương khoảng 12 phút quét liên tục. Hết thì dừng, không treo tiến trình.
+- `--also-plugin-state`: ghi thêm một file đúng định dạng cũ mà `openclaw doctor --fix` đọc được, để **một lần quét phục vụ cả phần đọc lẫn phần gửi**. Đây là chỗ tiết kiệm nhiều thời gian nhất.
+
+### 12.3 Một lần quét, dùng cho cả hai đường
+
+Đây là điểm quan trọng. Không có `--also-plugin-state` thì phải quét hai lần: một cho script, một cho plugin. Có nó thì:
+
+```bash
+# 1. Quét một lần, ghi cả hai chỗ
+node scripts/qr_login_helper.mjs --out ./secrets/session.json --qr ./tmp/zalo-qr.png --also-plugin-state
+
+# 2. Nạp phiên vào plugin
+openclaw doctor --fix
+
+# 3. Kiểm
+openclaw channels status --probe
+```
+
+Vì sao cần `openclaw doctor --fix`: plugin `zalouser` lưu phiên trong state có khoá, không đọc file JSON rời. Nhưng nó có sẵn một bước migration tên `zalouser-credentials-json-to-plugin-state`, chuyên đọc file `credentials.json` cũ và nạp vào state. Ghi file đúng định dạng rồi gọi doctor là dùng đúng đường chính thức, không phải hack.
+
+Định dạng file đó, để kiểm nếu cần:
+
+```json
+{
+  "profile": "default",
+  "imei": "...",
+  "cookie": [ { "name": "...", "value": "..." } ],
+  "userAgent": "...",
+  "createdAt": "2026-12-04T05:00:00.000Z",
+  "lastUsedAt": "2026-12-04T05:00:00.000Z"
+}
+```
+
+Bốn trường bắt buộc: `imei`, `cookie`, `userAgent`, `createdAt`. Thiếu `createdAt` là bị coi không hợp lệ và bị bỏ qua im lặng — đây là lỗi hay gặp khi tự viết file.
+
+### 12.4 Cách bot đẩy ảnh QR qua chat
+
+Bot không gửi được ảnh QR qua chính Zalo đang hỏng, nên phải đi đường khác. Hai cách, chọn theo hạ tầng:
+
+**Cách A — bot chủ động gửi ảnh qua Telegram**
+
+```js
+// Giả lập: chạy tiến trình con, đọc từng dòng JSON, mỗi lần có qr_ready thì gửi ảnh.
+const child = spawn('node', ['scripts/qr_login_helper.mjs',
+  '--out', './secrets/session.json', '--qr', './tmp/zalo-qr.png', '--also-plugin-state']);
+
+child.stdout.on('data', async (buf) => {
+  for (const line of buf.toString().split('\n').filter(Boolean)) {
+    let ev; try { ev = JSON.parse(line); } catch { continue; }
+    if (ev.event === 'qr_ready') {
+      await sendTelegramPhoto(chatId, ev.qrPath,
+        'Mã đăng nhập Zalo. Quét trong 60 giây bằng app Zalo của tài khoản cần dùng. Hết hạn em sẽ gửi mã mới.');
+    }
+    if (ev.event === 'qr_expired') {
+      await sendTelegramText(chatId, 'Mã cũ hết hạn, em gửi mã mới.');
+    }
+    if (ev.event === 'session_saved') {
+      await sendTelegramText(chatId, 'Đã đăng nhập xong. Em kiểm lại kênh gửi.');
+    }
+  }
+});
+```
+
+**Cách B — người dùng tự tải ảnh qua một link tạm**
+
+Chỉ dùng khi không có kênh chat thứ hai. Sinh một link có token ngẫu nhiên, hết hạn 10 phút, chỉ phục vụ đúng một file QR. Không đặt ảnh QR ở thư mục public.
+
+Cách A an toàn hơn vì ảnh đi thẳng vào chat riêng, không để lại URL nào trên Internet.
+
+### 12.5 Bảo mật: ảnh QR là mật khẩu dùng một lần
+
+Phải nói rõ cho người vận hành, vì đây là chỗ dễ sai nhất:
+
+- Ai quét được mã là **đăng nhập được** vào tài khoản đó. Không cần mật khẩu.
+- Chỉ gửi trong **chat riêng với đúng người**. Tuyệt đối không gửi vào nhóm.
+- Mã sống khoảng 60 giây. Gửi xong mà người dùng không quét kịp thì mã chết, không sao.
+- Script tự **xoá file ảnh** sau khi đăng nhập xong. Đừng tắt phần đó.
+- Không ghi ảnh QR vào log dạng base64. Chỉ ghi đường dẫn file.
+- Không đăng ảnh QR lên đâu có lịch sử công khai.
+
+Một điểm dễ bỏ sót: nếu máy chủ có nhiều người truy cập, file QR nằm trong `./tmp/` vẫn đọc được bởi người khác. Đặt `--qr` vào thư mục chỉ chủ tiến trình đọc được, hoặc chấp nhận rủi ro trong 60 giây.
+
+### 12.6 Quy trình hỗ trợ từ xa, đúng thứ tự
+
+1. Xác nhận người dùng có kênh chat thứ hai đang hoạt động (Telegram là phổ biến nhất).
+2. Chạy `qr_login_helper.mjs` với `--also-plugin-state`.
+3. Gửi ảnh QR vào chat riêng, kèm câu: quét trong 60 giây, hết hạn em gửi mã mới.
+4. Chờ `session_saved`.
+5. Chạy `openclaw doctor --fix`, rồi `openclaw channels status --probe`.
+6. Khai nhóm trong config nếu chưa khai (mục 3).
+7. Nhắn thử một tin trong nhóm bằng chính tài khoản đó.
+8. Chỉ báo xong khi tin thật đã hiện trong nhóm.
+
+### 12.7 Giới hạn phải nói trước với khách
+
+Cách này giải quyết phần đăng nhập, không giải quyết hai giới hạn của plugin (mục 11.2):
+
+- Không có tag thật trong câu trả lời.
+- Không có API đọc lịch sử cũ.
+
+Nếu khách cần một trong hai, phải chuyển sang listener tự viết, và khi đó QR của listener chính là thứ dùng để gửi — không cần plugin nữa. Khi đó bỏ `--also-plugin-state` để tránh hai đường cùng giữ một tài khoản.
