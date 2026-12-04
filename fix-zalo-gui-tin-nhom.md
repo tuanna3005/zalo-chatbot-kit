@@ -581,3 +581,88 @@ Ba mốc xác nhận xong việc:
 3. Có tin thật của bot trong nhóm.
 
 Thiếu mốc 3 thì chưa xong, dù hai mốc đầu đã đạt.
+
+## 13. Ca "bot từ chối gửi, bảo công cụ làm mất tiền tố group:"
+
+Triệu chứng: bot đã gửi được một tin vào nhóm (có mã tin thật), rồi những lần sau tự từ chối với lý do "công cụ làm mất tiền tố `group:`, có thể gửi nhầm chat riêng". Người dùng nhắn 4 lần, bot từ chối 4 lần.
+
+Nguyên nhân thật, đọc từ mã nguồn plugin `@openclaw/zalouser@2026.12.2`, hàm `normalizeZalouserTarget` và `parseZalouserOutboundTarget`:
+
+```js
+// rút gọn
+function parseZalouserOutboundTarget(raw) {
+  const n = normalizeZalouserTarget(raw);      // bỏ tiền tố zalouser:, zlu:
+  if (n.startsWith("group:")) return { threadId: n.slice(6), isGroup: true };
+  if (n.startsWith("user:"))  return { threadId: n.slice(5), isGroup: false };
+  return { threadId: n, isGroup: false };       // ← đây là cái bẫy
+}
+```
+
+Nói kiểu trẻ con: cái hộp thư có hai ngăn, ngăn "cả nhóm" và ngăn "một người". Muốn gửi vào ngăn nhóm thì phải dán nhãn `group:` lên phong bì. Không dán nhãn thì nhân viên bưu điện mặc định bỏ vào ngăn "một người". Không báo lỗi, không cảnh báo. Thư đi, nhưng vào sai ngăn.
+
+Hệ quả:
+
+- `--target "1234567890123456"` → gửi vào chat riêng của người có id đó, hoặc thất bại im lặng. Không phải nhóm.
+- `--target "group:1234567890123456"` → đúng nhóm.
+- Tên nhóm như `10Concept _TC. Phú Mỹ Hưng` → không resolve, trừ khi bật `dangerouslyAllowNameMatching: true`.
+
+Nên lỗi "mất tiền tố" không phải công cụ làm mất. Là người gọi không truyền tiền tố, và công cụ im lặng chọn nhánh chat riêng.
+
+### 13.1 Cách sửa, đúng 3 bước
+
+Bước 1. Lấy group ID dạng số, không lấy tên:
+
+```bash
+openclaw directory groups list --channel zalouser --query "10Concept"
+```
+
+Bước 2. Gửi thử bằng đúng định dạng, chạy trên máy Gateway:
+
+```bash
+openclaw message send --channel zalouser --target "group:<GROUP_ID>" --message "test"
+```
+
+Thấy tin thật trong nhóm là đường gửi thông. Không thấy thì kiểm `enabled: true` và `groups["<GROUP_ID>"].enabled`.
+
+Bước 3. Khai nhóm trong config, khoá phải là ID số:
+
+```json5
+{
+  channels: {
+    zalouser: {
+      enabled: true,
+      groupPolicy: "allowlist",
+      groups: {
+        "<GROUP_ID>": { enabled: true, requireMention: false }
+      }
+    }
+  }
+}
+```
+
+`requireMention: false` là khoá quan trọng. Mặc định là `true`: bot chỉ phản hồi khi có người @ nó. Muốn bot trả lời mọi tin trong nhóm thì phải tắt.
+
+### 13.2 Về @tag: phải nói thật với khách
+
+Plugin không gửi tag thật. Đã kiểm: toàn bộ package `@openclaw/zalouser@2026.12.2` có đúng 2 chỗ nhắc `mention`, cả hai đều là phía đọc tin vào. Phía gửi không có `mentionInfo`, nên không có tên xanh.
+
+Ba lựa chọn, chọn một:
+
+1. Bỏ yêu cầu @tag. Bot vẫn trả lời đúng người vì mỗi tin trong nhóm có `senderId`.
+2. Dùng quote: trả lời bằng cách trích tin của người đó. Plugin đọc `quoted_bot` là implicit mention, và người nhận thấy rõ đang nói với ai.
+3. Cần tag thật thì phải viết listener riêng gọi thẳng `zca-js` với `mentions` + `pos`/`len` Unicode. Khi đó bỏ `--also-plugin-state`.
+
+Đừng để bot tự nhận "không tag được" rồi từ chối gửi luôn. Không tag được vẫn gửi được.
+
+### 13.3 Câu để dán vào `AGENTS.md` của bot phía khách
+
+```markdown
+## Gửi tin vào nhóm Zalo
+
+- Target luôn có dạng `group:<id số>`. Không bao giờ dùng id trần, không dùng tên nhóm.
+- Id trần bị hiểu là chat riêng và gửi sai đích mà không báo lỗi.
+- Không gửi được tag thật qua plugin. Không tag được thì vẫn gửi, không từ chối.
+- Trước khi nói "không gửi được", chạy:
+  openclaw message send --channel zalouser --target "group:<id>" --message "test"
+  Rồi báo lại đúng kết quả, không suy đoán.
+```
